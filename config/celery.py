@@ -12,7 +12,13 @@ redis_host = os.getenv('REDIS_HOST', 'redis')  # Docker 환경에서는 'redis',
 redis_port = os.getenv('REDIS_PORT', '6379')
 
 
-broker_url = f"redis://{redis_host}:{redis_port}/0"
+# 브로커: RabbitMQ (작업 큐), 결과 백엔드: Redis
+rabbitmq_host = os.getenv('RABBITMQ_HOST', 'rabbitmq')
+rabbitmq_port = os.getenv('RABBITMQ_PORT', '5672')
+rabbitmq_user = os.getenv('RABBITMQ_USER', 'celery')
+rabbitmq_pass = os.getenv('RABBITMQ_PASS', 'celery')
+
+broker_url = f"amqp://{rabbitmq_user}:{rabbitmq_pass}@{rabbitmq_host}:{rabbitmq_port}//"
 result_backend = f"redis://{redis_host}:{redis_port}/1"
 
 app = Celery(
@@ -47,7 +53,7 @@ app.conf.update(
 app.autodiscover_tasks()
 
 logger = logging.getLogger(__name__)
-logger.info(f"Celery app configured with broker: {broker_url}")
+logger.info(f"Celery app configured with broker: amqp://{rabbitmq_host}:{rabbitmq_port}//")
 logger.info(f"Celery app configured with result backend: {result_backend}")
 
 # 명시적으로 태스크 모듈 임포트
