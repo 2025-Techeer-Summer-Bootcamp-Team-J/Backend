@@ -49,3 +49,4 @@ beautifulsoup4==4.12.3
 onnxruntime
 torch
 torchvision
+chromadb==1.5.9

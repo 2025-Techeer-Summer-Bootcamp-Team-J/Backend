@@ -1,6 +1,6 @@
 """RAG 파이프라인 모듈
 
-FirestoreVectorStore와 Gemini 기반 LLM을 활용하여 질병 정보를 생성합니다.
+ChunkStore(Chroma)와 Gemini 기반 LLM을 활용하여 질병 정보를 생성합니다.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from langchain.prompts import ChatPromptTemplate
 
 from langchain_google_genai import GoogleGenerativeAIEmbeddings  # type: ignore
 
-from RAG.vector_store import FirestoreVectorStore
+from RAG.vector_store import ChunkStore
 
 from functools import lru_cache
 from PIL import Image
@@ -68,10 +68,8 @@ def _get_retriever_and_llm(model_name: str | None = None):
         google_api_key=GEMINI_API_KEY.get_secret_value() if hasattr(GEMINI_API_KEY, "get_secret_value") else GEMINI_API_KEY
     )
     
-    logger.info("  - Firestore 벡터 스토어를 초기화합니다.")
-    vector_store = FirestoreVectorStore(embedding=embeddings)
-    retriever = vector_store.as_retriever(k=4)
-    logger.info("  - Retriever(문서 검색기)를 생성했습니다.")
+    logger.info("  - Chroma 청크 스토어를 초기화합니다.")
+    retriever = ChunkStore(embedding=embeddings)
 
     # google-generativeai 설정
     genai.configure(api_key=GEMINI_API_KEY.get_secret_value() if hasattr(GEMINI_API_KEY, "get_secret_value") else GEMINI_API_KEY)
@@ -85,9 +83,9 @@ def _get_retriever_and_llm(model_name: str | None = None):
 
 @lru_cache(maxsize=128)
 def _get_context_from_store(disease_name: str) -> str:
-    """Firestore retriever 결과를 캐싱 (LRU)"""
+    """청크 검색(상위 4건) 결과를 캐싱 (LRU)"""
     retriever, _ = _get_retriever_and_llm()
-    docs = retriever.invoke(disease_name)
+    docs = retriever.search(disease_name, k=4)
     raw = "\n".join([d.page_content for d in docs])
     return _clean_context(raw)
 
