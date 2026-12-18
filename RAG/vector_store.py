@@ -1,156 +1,89 @@
-"""FirestoreVectorStore
+"""ChunkStore
 
-LangChain VectorStore 래퍼가 아직 공식 지원되지 않으므로,
-간단한 brute-force 코사인 유사도 검색으로 Firestore 컬렉션을 사용한다.
-임베딩 모델은 LangChain Embeddings 인터페이스를 구현하는 객체(OpenAIEmbeddings 등)를 주입받는다.
+문헌을 청크로 잘라 임베딩하고 Chroma(PersistentClient, 별도 서버 없음)에 적재한다.
+검색은 Chroma의 HNSW 근사 최근접 탐색으로 상위 k개 청크를 가져온다.
+임베딩 모델은 LangChain Embeddings 인터페이스를 구현하는 객체를 주입받는다.
 """
 
 from __future__ import annotations
 
 import logging
-import time
-from typing import Any, List, Optional, Tuple
+import os
+from typing import Any, Dict, List
 
-import numpy as np
-from google.cloud import firestore  # type: ignore
-from crud.firestore import get_firestore_client
-from langchain_core.vectorstores import VectorStore
+import chromadb
+from chromadb.config import Settings
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 logger = logging.getLogger(__name__)
 
+# 청크 800자: embedding-001 입력 한도(2048 토큰)에 여유 있고, 4건 합쳐도 3,200자라
+# generator_service 의 컨텍스트 상한(4,000자) 안에 다 들어간다. 한 주제 단락이 대체로 한 청크에 담긴다.
+CHUNK_SIZE = 800
+# 겹침 100자(약 12%): 문장이 경계에서 잘려도 앞뒤 청크 한쪽에는 온전히 남기 위한 최소 값.
+CHUNK_OVERLAP = 100
 
-class FirestoreVectorStore(VectorStore):
-    """Google Firestore 기반 간단 VectorStore.
+COLLECTION_NAME = "skin_chunks"
+DEFAULT_PATH = "chroma_db"
 
-    Firestore 컬렉션 설계:
-        documents/{doc_id}: {"text": str, "metadata": dict}
-        vectors/{doc_id}:   {"embedding": List[float]}
+_splitter = RecursiveCharacterTextSplitter(
+    chunk_size=CHUNK_SIZE,
+    chunk_overlap=CHUNK_OVERLAP,
+    separators=["\n\n", "\n", ". ", " ", ""],
+)
+
+
+def split_document(source_id: str, text: str, metadata: Dict[str, Any] | None = None):
+    """문서를 청크로 자르고 (id, 청크 텍스트, 출처 메타데이터) 목록을 반환한다."""
+    # Chroma 메타데이터는 str/int/float/bool 만 허용하므로 None 은 뺀다
+    base = {k: v for k, v in (metadata or {}).items() if v is not None}
+    chunks = _splitter.split_text(text)
+    return [
+        (f"{source_id}#{i}", chunk, {**base, "source_id": source_id, "chunk_index": i, "chunk_count": len(chunks)})
+        for i, chunk in enumerate(chunks)
+    ]
+
+
+class ChunkStore:
+    """청크 단위 Chroma 벡터 스토어.
 
     Args:
-        project_id: GCP 프로젝트 ID (None 시 ADC 설정 값 사용)
-        collection_docs: 문서 저장 컬렉션 이름
-        collection_vectors: 벡터 저장 컬렉션 이름
         embedding: LangChain Embeddings 객체
+        path: Chroma 저장 폴더 (기본: 환경 변수 CHROMA_PATH 또는 ./chroma_db)
     """
 
-    def __init__(
-        self,
-        embedding: Embeddings,
-        project_id: Optional[str] = None,
-        collection_docs: str = "documents",
-        collection_vectors: str = "vectors",
-    ) -> None:
+    def __init__(self, embedding: Embeddings, path: str | None = None) -> None:
         self.embedding = embedding
-        self.client = get_firestore_client() if project_id is None else firestore.Client(project=project_id)
-        self.col_docs = self.client.collection(collection_docs)
-        self.col_vectors = self.client.collection(collection_vectors)
-
-    @classmethod
-    def from_texts(
-        cls,
-        texts: List[str],
-        embedding: Embeddings,
-        metadatas: Optional[List[dict[str, Any]]] = None,
-        **kwargs: Any,
-    ) -> "FirestoreVectorStore":
-        """텍스트 목록에서 FirestoreVectorStore를 생성하고 문서를 추가합니다."""
-        # FirestoreVectorStore 인스턴스 생성
-        store = cls(embedding=embedding, **kwargs)
-        # 생성된 인스턴스에 텍스트 추가
-        store.add_texts(texts=texts, metadatas=metadatas)
-        return store
+        client = chromadb.PersistentClient(
+            path=path or os.getenv("CHROMA_PATH", DEFAULT_PATH),
+            settings=Settings(anonymized_telemetry=False),
+        )
+        # 코사인 거리 HNSW 인덱스
+        self.col = client.get_or_create_collection(COLLECTION_NAME, metadata={"hnsw:space": "cosine"})
 
     # ------------------------ 저장 ------------------------
-    def add_texts(
-        self,
-        texts: List[str],
-        metadatas: Optional[List[dict[str, Any]]] = None,
-        ids: Optional[List[str]] = None,
-        **kwargs: Any,
-    ) -> List[str]:
-        """텍스트와 메타데이터를 Firestore에 저장합니다."""
-        metadatas = metadatas or [{} for _ in texts]
-        ids = ids or [self._gen_id() for _ in texts]
-        if not (len(texts) == len(metadatas) == len(ids)):
-            raise ValueError("texts, metadatas, ids 길이가 동일해야 합니다.")
-
-        embeddings: List[List[float]] = self.embedding.embed_documents(texts)
-        batch = self.client.batch()
-        for text, metadata, eid, emb in zip(texts, metadatas, ids, embeddings):
-            batch.set(self.col_docs.document(eid), {"text": text, "metadata": metadata})
-            batch.set(self.col_vectors.document(eid), {"embedding": emb})
-        batch.commit()
-        logger.info("FirestoreVectorStore: %d개 문서를 저장했습니다", len(texts))
-        return ids
+    def add_document(self, source_id: str, text: str, metadata: Dict[str, Any] | None = None) -> int:
+        """문서 하나를 청크로 잘라 적재한다. 같은 source_id 로 다시 넣으면 덮어쓴다."""
+        parts = split_document(source_id, text, metadata)
+        if not parts:
+            return 0
+        ids, chunks, metas = zip(*parts)
+        self.col.upsert(
+            ids=list(ids),
+            documents=list(chunks),
+            metadatas=list(metas),
+            embeddings=self.embedding.embed_documents(list(chunks)),
+        )
+        logger.info("ChunkStore: %s 를 %d개 청크로 적재했습니다", source_id, len(chunks))
+        return len(chunks)
 
     # ------------------------ 검색 ------------------------
-    def similarity_search(
-        self,
-        query: str,
-        k: int = 4,
-        **kwargs: Any,
-    ) -> List[Document]:
-        """코사인 유사도로 쿼리와 가장 유사한 문서를 반환합니다."""
-        logger.info("FirestoreVectorStore: 유사도 검색 시작")
-
-        # 1) 쿼리 임베딩
-        try:
-            query_emb = np.array(self.embedding.embed_query(query))
-        except Exception as e:
-            logger.error("쿼리 임베딩 실패: %s", e)
-            raise
-
-        # 2. 모든 벡터를 배치로 나누어 로드하고 유사도 계산
-        sims: List[Tuple[str, float]] = []
-        batch_size = 100
-        cursor = None
-        total_vectors = 0
-
-        while True:
-            if cursor:
-                query_ref = self.col_vectors.order_by("__name__").start_after(cursor).limit(batch_size)
-            else:
-                query_ref = self.col_vectors.order_by("__name__").limit(batch_size)
-            
-            vectors_batch = list(query_ref.stream())
-            if not vectors_batch:
-                break
-
-            for v in vectors_batch:
-                total_vectors += 1
-                eid = v.id
-                emb = np.asarray(v.get("embedding"), dtype=np.float32)
-                if emb.size == 0:
-                    continue
-                score = float(np.dot(query_emb, emb) / (np.linalg.norm(query_emb) * np.linalg.norm(emb) + 1e-10))
-                sims.append((eid, score))
-            
-            cursor = vectors_batch[-1]
-
-        logger.info(f"FirestoreVectorStore: 총 {total_vectors}개 벡터에 대한 유사도 계산 완료.")
-
-        # 3. 상위 K개 결과 정렬 및 선택
-        sims.sort(key=lambda x: x[1], reverse=True)
-        top_ids = [eid for eid, _ in sims[:k]]
-
-        # 4. 원본 문서 조회
-        docs: List[Document] = []
-        for eid in top_ids:
-            doc_ref = self.col_docs.document(eid).get()
-            if not doc_ref.exists:
-                continue
-            data = doc_ref.to_dict()
-            docs.append(Document(page_content=data["text"], metadata=data.get("metadata", {})))
-        
-        logger.info("FirestoreVectorStore: 유사도 검색을 완료했습니다.")
-        return docs
-
-    # ------------------------ Helpers ------------------------
-    @staticmethod
-    def _gen_id() -> str:
-        """랜덤 HEX 문자열 ID 생성"""
-        import uuid
-
-        return uuid.uuid4().hex
+    def search(self, query: str, k: int = 4) -> List[Document]:
+        """쿼리와 가까운 청크 상위 k개를 가까운 순으로 반환한다 (metadata['distance'] = 코사인 거리)."""
+        res = self.col.query(query_embeddings=[self.embedding.embed_query(query)], n_results=k)
+        return [
+            Document(page_content=text, metadata={**meta, "distance": dist})
+            for text, meta, dist in zip(res["documents"][0], res["metadatas"][0], res["distances"][0])
+        ]

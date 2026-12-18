@@ -35,7 +35,7 @@ sys.path.append(str(Path(__file__).resolve().parents[2]))  # project root
 
 from RAG.disease_store import DiseaseStore  # noqa: E402
 from langchain_google_genai import GoogleGenerativeAIEmbeddings  # noqa: E402
-from RAG.vector_store import FirestoreVectorStore  # noqa: E402
+from RAG.vector_store import ChunkStore  # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -180,7 +180,7 @@ def main() -> None:
     embedding_model = GoogleGenerativeAIEmbeddings(
         model="models/embedding-001", google_api_key=gemini_api_key
     )
-    vector_store = FirestoreVectorStore(embedding=embedding_model)
+    vector_store = ChunkStore(embedding=embedding_model)
     # 저장된 문서들 중, 임베딩할 내용(detailed_description)이 있는 것만 필터링
     docs_to_embed = [doc for doc in docs if doc.get('detailed_description')]
     if not docs_to_embed:
@@ -189,21 +189,14 @@ def main() -> None:
 
     logger.info(f"총 {len(docs)}개 문서 중 {len(docs_to_embed)}개의 문서에 대해 임베딩을 생성합니다.")
 
-    texts_to_embed = [doc['detailed_description'] for doc in docs_to_embed]
-    metadatas = [
-        {
-            "doc_id": doc["doc_id"],
-            "disease_name": doc["disease_name"],
-            "url": doc["출처"]["url"],
-        }
-        for doc in docs_to_embed
-    ]
-    vector_store.add_texts(
-        texts=texts_to_embed,
-        metadatas=metadatas,
-        batch_size=5  # Gemini API 동시 요청 제한 고려
-    )
-    logger.info("임베딩 저장 완료: %d 건", len(texts_to_embed))
+    # 문서 한 건씩 청크로 잘라 Chroma에 적재
+    for doc in docs_to_embed:
+        vector_store.add_document(
+            source_id=doc["doc_id"],
+            text=doc["detailed_description"],
+            metadata={"disease_name": doc["disease_name"], "url": doc["출처"]["url"]},
+        )
+    logger.info("임베딩 저장 완료: %d 건", len(docs_to_embed))
 
 
 if __name__ == "__main__":

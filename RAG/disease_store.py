@@ -10,7 +10,7 @@
         "source": {"기관명": str, "url": str}
     }
 
-FirestoreVectorStore 와 동일하게 환경 변수를 사용하여 클라이언트를 초기화한다.
+Firestore 클라이언트는 환경 변수로 초기화한다.
 """
 from __future__ import annotations
 
